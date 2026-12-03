@@ -56,7 +56,7 @@ label {
     color: #4a5568;
 }
 
-input[type="file"], input[type="text"] {
+input[type="file"], input[type="text"], input[type="number"] {
     padding: 10px;
     border: 1px solid #e2e8f0;
     border-radius: 6px;
@@ -78,6 +78,11 @@ button {
 
 button:hover {
     background: #2b6cb0;
+}
+
+button:disabled {
+    background: #a0aec0;
+    cursor: not-allowed;
 }
 
 .stats-grid {
@@ -123,6 +128,21 @@ hr {
 
 .search-box input {
     flex: 1;
+}
+
+.range-fields {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+}
+
+.range-results {
+    max-height: 260px;
+    overflow: auto;
+    padding: 12px;
+    background: #f7fafc;
+    border-radius: 6px;
+    white-space: pre-wrap;
 }
 
 .badge {

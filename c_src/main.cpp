@@ -1,19 +1,141 @@
 #include <iostream>
 #include <fstream>
+#include <algorithm>
+#include <cctype>
+#include <climits>
 #include <cstring>
-#include <cstdlib>
+#include <string>
+#include <vector>
 #include <emscripten.h>
-
+using namespace std;
 // ==========================================
 // 1. Transaction Record Struct
 // ==========================================
 struct TransactionRecord {
     char id[64];
     char date[32];
-    double amount;
+    long long amountCents;
     char memo[256];
     char status[32];
 };
+
+string formatAmount(long long cents) {
+    long long whole = cents / 100;
+    int fraction = static_cast<int>(cents % 100);
+    bool negative = cents < 0;
+    if (negative) {
+        whole = -whole;
+        fraction = -fraction;
+    }
+
+    string result = negative ? "-" : "";
+    result += to_string(whole) + ".";
+    if (fraction < 10) result += "0";
+    result += to_string(fraction);
+    return result;
+}
+
+bool parseAmountCents(const string& text, long long& cents) {
+    size_t pos = 0;
+    while (pos < text.size() && isspace(static_cast<unsigned char>(text[pos]))) pos++;
+
+    bool negative = false;
+    if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+        negative = text[pos] == '-';
+        pos++;
+    }
+
+    const unsigned long long limit = negative
+        ? static_cast<unsigned long long>(LLONG_MAX) + 1ULL
+        : static_cast<unsigned long long>(LLONG_MAX);
+    const unsigned long long maxWhole = limit / 100ULL;
+    unsigned long long whole = 0;
+    bool hasDigit = false;
+
+    while (pos < text.size() && isdigit(static_cast<unsigned char>(text[pos]))) {
+        hasDigit = true;
+        unsigned int digit = static_cast<unsigned int>(text[pos] - '0');
+        if (whole > maxWhole / 10ULL ||
+            (whole == maxWhole / 10ULL && digit > maxWhole % 10ULL)) {
+            return false;
+        }
+        whole = whole * 10ULL + digit;
+        pos++;
+    }
+
+    unsigned int fraction = 0;
+    int fractionalDigits = 0;
+    int roundingDigit = 0;
+    if (pos < text.size() && text[pos] == '.') {
+        pos++;
+        while (pos < text.size() && isdigit(static_cast<unsigned char>(text[pos]))) {
+            hasDigit = true;
+            if (fractionalDigits < 2) {
+                fraction = fraction * 10 + static_cast<unsigned int>(text[pos] - '0');
+            } else if (fractionalDigits == 2) {
+                roundingDigit = text[pos] - '0';
+            }
+            fractionalDigits++;
+            pos++;
+        }
+        if (fractionalDigits == 1) fraction *= 10;
+    }
+
+    while (pos < text.size() && isspace(static_cast<unsigned char>(text[pos]))) pos++;
+    if (!hasDigit || pos != text.size()) return false;
+
+    unsigned long long magnitude = whole * 100ULL + fraction;
+    if (roundingDigit >= 5) magnitude++;
+    if (magnitude > limit) return false;
+
+    if (negative) {
+        cents = magnitude == limit
+            ? LLONG_MIN
+            : -static_cast<long long>(magnitude);
+    } else {
+        cents = static_cast<long long>(magnitude);
+    }
+    return true;
+}
+
+bool copyField(char* destination, size_t capacity, const string& value) {
+    if (value.size() >= capacity) return false;
+    memcpy(destination, value.c_str(), value.size() + 1);
+    return true;
+}
+
+void writeCsvField(ostream& output, const char* value) {
+    bool needsQuotes = false;
+    for (const char* curr = value; *curr; curr++) {
+        if (*curr == ',' || *curr == '"' || *curr == '\r' || *curr == '\n') {
+            needsQuotes = true;
+            break;
+        }
+    }
+
+    if (!needsQuotes) {
+        output << value;
+        return;
+    }
+
+    output << '"';
+    for (const char* curr = value; *curr; curr++) {
+        if (*curr == '"') output << '"';
+        output << *curr;
+    }
+    output << '"';
+}
+
+void writeTransactionCsv(ostream& output, const TransactionRecord& record) {
+    writeCsvField(output, record.id);
+    output << ',';
+    writeCsvField(output, record.date);
+    output << ',' << formatAmount(record.amountCents) << ',';
+    writeCsvField(output, record.memo);
+    output << ',';
+    writeCsvField(output, record.status);
+    output << '\n';
+}
 
 // ==========================================
 // 2. Custom Doubly Linked List (Audit Trail)
@@ -34,14 +156,18 @@ private:
 public:
     CustomDoublyLinkedList() : head(nullptr), tail(nullptr), count(0) {}
 
-    ~CustomDoublyLinkedList() {
+    void clear() {
         ListNode* curr = head;
         while (curr) {
             ListNode* temp = curr;
             curr = curr->next;
             delete temp;
         }
+        head = tail = nullptr;
+        count = 0;
     }
+
+    ~CustomDoublyLinkedList() { clear(); }
 
     void append(const TransactionRecord& rec) {
         ListNode* newNode = new ListNode(rec);
@@ -56,6 +182,13 @@ public:
     }
 
     int size() const { return count; }
+
+    void writeCsv(ostream& output) const {
+        output << "Transaction_ID,Date,Amount,Description,Status\n";
+        for (ListNode* curr = head; curr; curr = curr->next) {
+            writeTransactionCsv(output, curr->record);
+        }
+    }
 };
 
 // ==========================================
@@ -86,7 +219,7 @@ public:
         for (int i = 0; i < BUCKET_COUNT; i++) buckets[i] = nullptr;
     }
 
-    ~CustomHashTable() {
+    void clear() {
         for (int i = 0; i < BUCKET_COUNT; i++) {
             HashNode* curr = buckets[i];
             while (curr) {
@@ -94,8 +227,11 @@ public:
                 curr = curr->next;
                 delete temp;
             }
+            buckets[i] = nullptr;
         }
     }
+
+    ~CustomHashTable() { clear(); }
 
     void insert(const TransactionRecord& rec) {
         unsigned int idx = hashFunction(rec.id);
@@ -104,11 +240,13 @@ public:
         buckets[idx] = newNode;
     }
 
-    bool findAndMarkMatched(const char* id, double amount) {
+    bool findAndMarkMatched(const char* id, long long amountCents) {
         unsigned int idx = hashFunction(id);
         HashNode* curr = buckets[idx];
         while (curr) {
-            if (strcmp(curr->record.id, id) == 0 && curr->record.amount == amount) {
+            if (strcmp(curr->record.id, id) == 0 &&
+                curr->record.amountCents == amountCents &&
+                strcmp(curr->record.status, "MATCHED") != 0) {
                 strcpy(curr->record.status, "MATCHED");
                 return true;
             }
@@ -140,7 +278,7 @@ private:
     void heapifyUp(int index) {
         while (index > 0) {
             int parent = (index - 1) / 2;
-            if (array[index].amount > array[parent].amount) {
+            if (array[index].amountCents > array[parent].amountCents) {
                 TransactionRecord temp = array[index];
                 array[index] = array[parent];
                 array[parent] = temp;
@@ -148,6 +286,29 @@ private:
             } else {
                 break;
             }
+        }
+    }
+
+    void heapifyDown(int index) {
+        while (true) {
+            int largest = index;
+            int left = index * 2 + 1;
+            int right = index * 2 + 2;
+
+            if (left < heapSize &&
+                array[left].amountCents > array[largest].amountCents) {
+                largest = left;
+            }
+            if (right < heapSize &&
+                array[right].amountCents > array[largest].amountCents) {
+                largest = right;
+            }
+            if (largest == index) return;
+
+            TransactionRecord temp = array[index];
+            array[index] = array[largest];
+            array[largest] = temp;
+            index = largest;
         }
     }
 
@@ -169,61 +330,151 @@ public:
 
     int size() const { return heapSize; }
 
+    void clear() { heapSize = 0; }
+
     bool getMax(TransactionRecord& outRec) {
         if (heapSize == 0) return false;
         outRec = array[0];
         return true;
     }
-};
 
-// ==========================================
-// 5. Custom Trie (Vendor Prefix Search)
-// ==========================================
-struct TrieNode {
-    TrieNode* children[128];
-    bool isEndOfWord;
-    TrieNode() : isEndOfWord(false) {
-        for (int i = 0; i < 128; i++) children[i] = nullptr;
+    bool extractMax(TransactionRecord& outRec) {
+        if (heapSize == 0) return false;
+        outRec = array[0];
+        heapSize--;
+        if (heapSize > 0) {
+            array[0] = array[heapSize];
+            heapifyDown(0);
+        }
+        return true;
     }
 };
 
-class CustomTrie {
-private:
-    TrieNode* root;
+// ==========================================
+// 5. Custom Binary Search Tree (Vendor Prefix Search)
+// ==========================================
+struct VendorNode {
+    string memo;
+    VendorNode* left;
+    VendorNode* right;
+    int height;
 
-    void destroyRecursive(TrieNode* node) {
-        if (!node) return;
-        for (int i = 0; i < 128; i++) {
-            if (node->children[i]) destroyRecursive(node->children[i]);
+    VendorNode(const string& value)
+        : memo(value), left(nullptr), right(nullptr), height(1) {}
+};
+
+class CustomBinarySearchTree {
+private:
+    VendorNode* root;
+
+    int getHeight(VendorNode* node) {
+        return node ? node->height : 0;
+    }
+
+    int getBalance(VendorNode* node) {
+        return node ? getHeight(node->left) - getHeight(node->right) : 0;
+    }
+
+    VendorNode* rightRotate(VendorNode* y) {
+        VendorNode* x = y->left;
+        VendorNode* subtree = x->right;
+        x->right = y;
+        y->left = subtree;
+        y->height = 1 + max(getHeight(y->left), getHeight(y->right));
+        x->height = 1 + max(getHeight(x->left), getHeight(x->right));
+        return x;
+    }
+
+    VendorNode* leftRotate(VendorNode* x) {
+        VendorNode* y = x->right;
+        VendorNode* subtree = y->left;
+        y->left = x;
+        x->right = subtree;
+        x->height = 1 + max(getHeight(x->left), getHeight(x->right));
+        y->height = 1 + max(getHeight(y->left), getHeight(y->right));
+        return y;
+    }
+
+    VendorNode* balanceNode(VendorNode* node) {
+        node->height = 1 + max(getHeight(node->left), getHeight(node->right));
+        int balance = getBalance(node);
+
+        if (balance > 1) {
+            if (getBalance(node->left) < 0) {
+                node->left = leftRotate(node->left);
+            }
+            return rightRotate(node);
         }
+        if (balance < -1) {
+            if (getBalance(node->right) > 0) {
+                node->right = rightRotate(node->right);
+            }
+            return leftRotate(node);
+        }
+        return node;
+    }
+
+    VendorNode* insertRecursive(VendorNode* node, const string& memo) {
+        if (!node) return new VendorNode(memo);
+
+        if (memo < node->memo) {
+            node->left = insertRecursive(node->left, memo);
+        } else if (memo > node->memo) {
+            node->right = insertRecursive(node->right, memo);
+        } else {
+            return node;
+        }
+
+        return balanceNode(node);
+    }
+
+    void destroyRecursive(VendorNode* node) {
+        if (!node) return;
+        destroyRecursive(node->left);
+        destroyRecursive(node->right);
         delete node;
     }
 
 public:
-    CustomTrie() { root = new TrieNode(); }
-    ~CustomTrie() { destroyRecursive(root); }
+    CustomBinarySearchTree() : root(nullptr) {}
+    ~CustomBinarySearchTree() { clear(); }
+
+    void clear() {
+        destroyRecursive(root);
+        root = nullptr;
+    }
 
     void insert(const char* str) {
-        TrieNode* curr = root;
+        string memo;
         for (int i = 0; str[i] != '\0'; i++) {
             unsigned char idx = (unsigned char)str[i];
             if (idx >= 128) continue;
-            if (!curr->children[idx]) {
-                curr->children[idx] = new TrieNode();
-            }
-            curr = curr->children[idx];
+            memo += (char)idx;
         }
-        curr->isEndOfWord = true;
+        root = insertRecursive(root, memo);
     }
 
     bool searchPrefix(const char* prefix) {
-        TrieNode* curr = root;
+        string value;
         for (int i = 0; prefix[i] != '\0'; i++) {
             unsigned char idx = (unsigned char)prefix[i];
-            if (idx >= 128 || !curr->children[idx]) return false;
-            curr = curr->children[idx];
+            if (idx >= 128) return false;
+            value += (char)idx;
         }
-        return true;
+        if (value.empty()) return true;
+
+        VendorNode* curr = root;
+        VendorNode* candidate = nullptr;
+        while (curr) {
+            if (curr->memo >= value) {
+                candidate = curr;
+                curr = curr->left;
+            } else {
+                curr = curr->right;
+            }
+        }
+        return candidate &&
+            candidate->memo.compare(0, value.size(), value) == 0;
     }
 };
 
@@ -270,7 +521,7 @@ private:
     AVLNode* insertRecursive(AVLNode* node, const TransactionRecord& rec) {
         if (!node) return new AVLNode(rec);
 
-        if (rec.amount < node->record.amount)
+        if (rec.amountCents < node->record.amountCents)
             node->left = insertRecursive(node->left, rec);
         else
             node->right = insertRecursive(node->right, rec);
@@ -278,16 +529,16 @@ private:
         node->height = 1 + maxVal(getHeight(node->left), getHeight(node->right));
         int balance = getBalance(node);
 
-        if (balance > 1 && rec.amount < node->left->record.amount)
-            return rightRotate(node);
-        if (balance < -1 && rec.amount > node->right->record.amount)
-            return leftRotate(node);
-        if (balance > 1 && rec.amount > node->left->record.amount) {
-            node->left = leftRotate(node->left);
+        if (balance > 1) {
+            if (getBalance(node->left) < 0) {
+                node->left = leftRotate(node->left);
+            }
             return rightRotate(node);
         }
-        if (balance < -1 && rec.amount < node->right->record.amount) {
-            node->right = rightRotate(node->right);
+        if (balance < -1) {
+            if (getBalance(node->right) > 0) {
+                node->right = rightRotate(node->right);
+            }
             return leftRotate(node);
         }
         return node;
@@ -300,12 +551,45 @@ private:
         delete node;
     }
 
+    int writeRangeRecursive(
+        AVLNode* node,
+        long long minCents,
+        long long maxCents,
+        ostream& output
+    ) const {
+        if (!node) return 0;
+
+        int count = 0;
+        if (node->record.amountCents >= minCents) {
+            count += writeRangeRecursive(node->left, minCents, maxCents, output);
+        }
+        if (node->record.amountCents >= minCents &&
+            node->record.amountCents <= maxCents) {
+            writeTransactionCsv(output, node->record);
+            count++;
+        }
+        if (node->record.amountCents <= maxCents) {
+            count += writeRangeRecursive(node->right, minCents, maxCents, output);
+        }
+        return count;
+    }
+
 public:
     CustomAVLTree() : root(nullptr) {}
-    ~CustomAVLTree() { destroyRecursive(root); }
+    ~CustomAVLTree() { clear(); }
+
+    void clear() {
+        destroyRecursive(root);
+        root = nullptr;
+    }
 
     void insert(const TransactionRecord& rec) {
         root = insertRecursive(root, rec);
+    }
+
+    int writeRangeCsv(long long minCents, long long maxCents, ostream& output) const {
+        output << "Transaction_ID,Date,Amount,Description,Status\n";
+        return writeRangeRecursive(root, minCents, maxCents, output);
     }
 };
 
@@ -315,7 +599,7 @@ public:
 CustomHashTable glHashTable;
 CustomDoublyLinkedList auditList;
 CustomMaxHeap discrepancyQueue;
-CustomTrie vendorTrie;
+CustomBinarySearchTree vendorMemoTree;
 CustomAVLTree rangeTree;
 
 int totalProcessed = 0;
@@ -324,71 +608,96 @@ int totalUnmatched = 0;
 
 extern "C" {
 
-void parseCSVLine(const char* line, TransactionRecord& rec) {
-    int col = 0, idx = 0;
-    char temp[256] = {0};
+bool parseCSVLine(const char* line, TransactionRecord& rec) {
+    vector<string> columns;
+    string field;
+    bool insideQuotes = false;
+    bool afterClosingQuote = false;
 
-    for (int i = 0; line[i] != '\0' && line[i] != '\r' && line[i] != '\n'; i++) {
-        if (line[i] == ',') {
-            temp[idx] = '\0';
-            if (col == 0) strncpy(rec.id, temp, 63);
-            else if (col == 1) strncpy(rec.date, temp, 31);
-            else if (col == 2) rec.amount = atof(temp);
-            col++;
-            idx = 0;
-            temp[0] = '\0';
+    for (size_t i = 0; line[i] != '\0'; i++) {
+        char ch = line[i];
+        if (insideQuotes) {
+            if (ch == '"') {
+                if (line[i + 1] == '"') {
+                    field += '"';
+                    i++;
+                } else {
+                    insideQuotes = false;
+                    afterClosingQuote = true;
+                }
+            } else if (ch == '\r' || ch == '\n') {
+                return false;
+            } else {
+                field += ch;
+            }
+        } else if (ch == ',') {
+            columns.push_back(field);
+            field.clear();
+            afterClosingQuote = false;
+        } else if (ch == '"' && field.empty() && !afterClosingQuote) {
+            insideQuotes = true;
+        } else if (ch == '\r' || ch == '\n') {
+            break;
+        } else if (afterClosingQuote) {
+            if (!isspace(static_cast<unsigned char>(ch))) return false;
         } else {
-            if (idx < 255) temp[idx++] = line[i];
+            if (ch == '"') return false;
+            field += ch;
         }
     }
-    temp[idx] = '\0';
-    if (col == 3) strncpy(rec.memo, temp, 255);
+
+    if (insideQuotes) return false;
+    columns.push_back(field);
+    if (columns.size() != 4) return false;
+
+    rec = TransactionRecord{};
+    if (!copyField(rec.id, sizeof(rec.id), columns[0]) ||
+        !copyField(rec.date, sizeof(rec.date), columns[1]) ||
+        !copyField(rec.memo, sizeof(rec.memo), columns[3]) ||
+        !parseAmountCents(columns[2], rec.amountCents)) {
+        return false;
+    }
     strcpy(rec.status, "UNMATCHED");
+    return true;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int processFilesFromMEMFS(const char* bankFilePath, const char* glFilePath) {
+    ifstream glFile(glFilePath);
+    if (!glFile.is_open()) return -1;
+    ifstream bankFile(bankFilePath);
+    if (!bankFile.is_open()) return -2;
+
+    glHashTable.clear();
+    auditList.clear();
+    discrepancyQueue.clear();
+    vendorMemoTree.clear();
+    rangeTree.clear();
     totalProcessed = 0;
     totalMatched = 0;
     totalUnmatched = 0;
 
-    // Ingest General Ledger via std::ifstream into HashTable
-    std::ifstream glFile(glFilePath);
-    if (!glFile.is_open()) return -1;
+    string line;
+    if (!getline(glFile, line) || !getline(bankFile, line)) return -3;
 
-    char line[512];
-    glFile.getline(line, 512); // Skip header
-
-    while (glFile.getline(line, 512)) {
-        if (strlen(line) < 5) continue;
-        TransactionRecord rec;
-        parseCSVLine(line, rec);
+    while (getline(glFile, line)) {
+        if (line.empty()) continue;
+        TransactionRecord rec{};
+        if (!parseCSVLine(line.c_str(), rec)) return -3;
         glHashTable.insert(rec);
     }
-    glFile.close();
+    if (glFile.bad()) return -3;
 
-    // Ingest Bank Feed via std::ifstream & Reconcile
-    std::ifstream bankFile(bankFilePath);
-    if (!bankFile.is_open()) return -2;
-
-    bankFile.getline(line, 512); // Skip header
-
-    std::ofstream reportFile("/reconciliation_report.csv");
-    reportFile << "Transaction_ID,Date,Amount,Description,Status\n";
-
-    while (bankFile.getline(line, 512)) {
-        if (strlen(line) < 5) continue;
-        TransactionRecord rec;
-        parseCSVLine(line, rec);
+    while (getline(bankFile, line)) {
+        if (line.empty()) continue;
+        TransactionRecord rec{};
+        if (!parseCSVLine(line.c_str(), rec)) return -3;
         totalProcessed++;
 
-        // Add memo to Trie
-        vendorTrie.insert(rec.memo);
+        // Add memo to the vendor prefix search tree
+        vendorMemoTree.insert(rec.memo);
 
-        // Add to AVL Tree by amount
-        rangeTree.insert(rec);
-
-        if (glHashTable.findAndMarkMatched(rec.id, rec.amount)) {
+        if (glHashTable.findAndMarkMatched(rec.id, rec.amountCents)) {
             strcpy(rec.status, "MATCHED");
             totalMatched++;
         } else {
@@ -397,15 +706,16 @@ int processFilesFromMEMFS(const char* bankFilePath, const char* glFilePath) {
             discrepancyQueue.insert(rec);
         }
 
-        // Append to Doubly Linked List Audit Log
+        rangeTree.insert(rec);
         auditList.append(rec);
-
-        reportFile << rec.id << "," << rec.date << "," << rec.amount << "," 
-                   << rec.memo << "," << rec.status << "\n";
     }
+    if (bankFile.bad()) return -3;
 
-    bankFile.close();
+    ofstream reportFile("/reconciliation_report.csv");
+    if (!reportFile.is_open()) return -4;
+    auditList.writeCsv(reportFile);
     reportFile.close();
+    if (!reportFile) return -4;
     return 0;
 }
 
@@ -422,8 +732,40 @@ EMSCRIPTEN_KEEPALIVE
 int getDiscrepancyQueueSize() { return discrepancyQueue.size(); }
 
 EMSCRIPTEN_KEEPALIVE
+int queryAmountRange(const char* minAmount, const char* maxAmount) {
+    long long minCents;
+    long long maxCents;
+    if (!minAmount || !maxAmount ||
+        !parseAmountCents(minAmount, minCents) ||
+        !parseAmountCents(maxAmount, maxCents)) {
+        return -1;
+    }
+    if (minCents > maxCents) return -2;
+
+    ofstream rangeReport("/amount_range_report.csv");
+    if (!rangeReport.is_open()) return -3;
+    int resultCount = rangeTree.writeRangeCsv(minCents, maxCents, rangeReport);
+    rangeReport.close();
+    if (!rangeReport) return -3;
+    return resultCount;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* popHighestDiscrepancy() {
+    static string summary;
+    TransactionRecord rec;
+    if (!discrepancyQueue.extractMax(rec)) {
+        summary = "No discrepancies remain.";
+        return summary.c_str();
+    }
+    summary = string(rec.id) + " | " + formatAmount(rec.amountCents) +
+        " | " + rec.memo;
+    return summary.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE
 bool searchVendorPrefix(const char* prefix) {
-    return vendorTrie.searchPrefix(prefix);
+    return vendorMemoTree.searchPrefix(prefix);
 }
 
 }
