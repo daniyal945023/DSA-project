@@ -48,7 +48,21 @@ The struct gives every transaction a shared format. `amountCents` stores money a
 
 ### Section 2: Custom doubly linked list - audit trail
 
-Each bank transaction is appended to a list in the order it was read. Every node has links to both the previous and next node. At the end of processing, the list is traversed to write `reconciliation_report.csv`, preserving the original bank-feed order.
+Each list node stores one transaction and two pointers: `prev` links to the previous node and `next` links to the next node. The list itself keeps `head`, `tail`, and `count`. `head` and `tail` make it possible to add a record at the end without walking through all earlier records; `count` supports the `size()` operation.
+
+The node is defined like this:
+
+```cpp
+struct ListNode {
+    TransactionRecord record;
+    ListNode* prev;
+    ListNode* next;
+    ListNode(const TransactionRecord& rec)
+        : record(rec), prev(nullptr), next(nullptr) {}
+};
+```
+
+Each bank transaction is appended in the order it was read. At the end of processing, the list is traversed from `head` through each `next` pointer to write `reconciliation_report.csv`, preserving the original bank-feed order.
 
 Example from the source:
 
@@ -66,11 +80,40 @@ void append(const TransactionRecord& rec) {
 }
 ```
 
-For the first record, both `head` and `tail` point to the new node. Later records are linked after the current tail, so adding a record does not require searching through the list.
+For the first record, both `head` and `tail` point to the new node. Later records are linked after the current tail, so adding a record does not require searching through the list (`O(1)` append). `clear()` walks from `head`, deletes each node, then resets the pointers and count; the destructor calls `clear()` to release the list's memory. The report writer similarly walks forward through the nodes, taking `O(n)` time for `n` transactions.
 
 ### Section 3: Custom hash table - ledger matching
 
-The general-ledger transactions are stored in a hash table with 101 buckets. A transaction ID is hashed to choose a bucket; collisions are kept in a linked chain. For each bank transaction, the table searches that bucket for the same ID and amount in cents. Once a ledger record is matched, it is marked as used, so it cannot match another bank row.
+The general-ledger transactions are stored in a fixed array of 101 bucket pointers. Each bucket is either empty or points to a singly linked chain of `HashNode` objects. This design is called separate chaining: when different IDs map to the same bucket, their nodes are linked together instead of overwriting one another.
+
+```cpp
+struct HashNode {
+    TransactionRecord record;
+    HashNode* next;
+    HashNode(const TransactionRecord& rec) : record(rec), next(nullptr) {}
+};
+
+static const int BUCKET_COUNT = 101;
+HashNode* buckets[BUCKET_COUNT];
+
+unsigned int hashFunction(const char* str) {
+    unsigned int hash = 5381;
+    int c;
+    while ((c = *str++)) {
+        hash = ((hash << 5) + hash) + c;
+    }
+    return hash % BUCKET_COUNT;
+}
+
+void insert(const TransactionRecord& rec) {
+    unsigned int idx = hashFunction(rec.id);
+    HashNode* newNode = new HashNode(rec);
+    newNode->next = buckets[idx];
+    buckets[idx] = newNode;
+}
+```
+
+The hash function turns the characters in an ID into a number, then `% BUCKET_COUNT` maps it to a valid bucket index. Insertion adds a new node at the front of that bucket's chain. For each bank transaction, the table searches that chain for the same ID and amount in cents. Once a ledger record is matched, it is marked as used, so it cannot match another bank row.
 
 Lookup is expected to be close to `O(1)` when records are distributed across buckets, but can degrade if many records collide in one bucket.
 
@@ -95,9 +138,15 @@ bool findAndMarkMatched(const char* id, long long amountCents) {
 
 This checks records in the ID's bucket, comparing both ID and amount. When it finds an unused match, it marks that ledger record as `MATCHED`; otherwise, it reports that no match was found.
 
+With a good distribution of IDs, a bucket contains only a few records, so insertion and lookup are expected `O(1)`. If many IDs collide into one bucket, the chain may contain most records and lookup can take `O(n)`. `clear()` deletes every chain before a new reconciliation run, and the destructor does the same when the table is destroyed.
+
 ### Section 4: Custom max-heap - discrepancies
 
-Transactions that do not match the ledger are inserted into a max-heap backed by a dynamically resized array. The largest amount stays at the top. `extractMax` removes and returns that transaction, allowing the interface to inspect the highest-value discrepancy first.
+Only bank transactions that do not match the ledger are inserted into this max-heap. It is stored in a dynamically allocated array with an initial capacity of 16; when full, `resize()` doubles the capacity and copies the existing entries. The heap is not a fully sorted array. Instead, it maintains the rule that each parent has an amount at least as large as its children, which keeps the largest amount at the root (`array[0]`).
+
+For an element at array index `i`, the parent index is `(i - 1) / 2`, and its children are at `2 * i + 1` and `2 * i + 2`. These index formulas let the heap represent a binary tree without storing pointers.
+
+Transactions that do not match the ledger are inserted into the heap. The largest amount stays at the top. `extractMax` removes and returns that transaction, allowing the interface to inspect the highest-amount discrepancy first.
 
 Example from the source:
 
@@ -123,9 +172,34 @@ bool extractMax(TransactionRecord& outRec) {
 
 Insertion places a new item at the end and `heapifyUp` restores the max-heap order. Extraction returns the root (the largest amount), moves the last item to the root, and `heapifyDown` restores the order.
 
+`heapifyUp` repeatedly compares a new item with its parent and swaps it upward when it is larger. `heapifyDown` compares a parent with its children and swaps it with the larger child until the max-heap rule is restored. Both operations take `O(log n)` time; reading the root with `getMax()` takes `O(1)`. `clear()` sets the heap size to zero so the allocated array can be reused on the next run.
+
 ### Section 5: AVL-balanced binary search tree - vendor prefixes
 
-Bank transaction memos are stored as keys in a binary search tree. Rotations keep the tree balanced as keys are inserted. A prefix search finds the first key that could begin with the requested text and checks whether it actually does. This supports searches such as `ACME` matching `ACME OFFICE SUPPLIES`.
+This is a binary search tree ordered by memo text, with AVL balancing added to prevent it from becoming a long one-sided chain. Each `VendorNode` stores one memo, pointers to its left and right children, and the node's height. Smaller strings go left and larger strings go right; inserting a duplicate memo does nothing, since prefix search only needs to know whether a matching memo exists.
+
+After insertion, the code calculates a node's balance factor as `left subtree height - right subtree height`. A difference greater than 1 or less than -1 means the node is unbalanced, so the tree uses one or two rotations to restore balance while preserving the string ordering:
+
+```cpp
+int balance = getBalance(node);
+
+if (balance > 1) {
+    if (getBalance(node->left) < 0) {
+        node->left = leftRotate(node->left);
+    }
+    return rightRotate(node);
+}
+if (balance < -1) {
+    if (getBalance(node->right) > 0) {
+        node->right = rightRotate(node->right);
+    }
+    return leftRotate(node);
+}
+```
+
+A single rotation fixes a left-left or right-right imbalance. The preliminary rotation inside the `if` handles left-right or right-left cases. Keeping the tree balanced keeps insertion and prefix lookup to `O(log n)` tree comparisons.
+
+A prefix search finds the first key that could begin with the requested text and checks whether it actually does. This supports searches such as `ACME` matching `ACME OFFICE SUPPLIES`.
 
 The index is ASCII-oriented; non-ASCII text is not supported consistently.
 
@@ -148,9 +222,40 @@ return candidate &&
 
 This excerpt comes from `searchPrefix`. It walks the ordered tree to find the first memo that is lexicographically at least as large as the prefix, then checks whether that memo starts with the prefix. The tree's insertion code uses AVL rotations to keep its height balanced.
 
+An empty prefix returns `true`; nonempty prefixes are only supported consistently for ASCII text. `clear()` recursively deletes the nodes and resets the root before a new run.
+
 ### Section 6: Custom AVL tree - amount ranges
 
-Every bank transaction is also inserted into an AVL tree ordered by amount in cents. For an amount-range request, the tree visits only branches that could contain values between the lower and upper limits, then writes matching transactions to `amount_range_report.csv`. Both range limits are inclusive.
+Every bank transaction is also inserted into a separate AVL tree ordered by `amountCents`. An `AVLNode` stores the complete transaction, left and right child pointers, and its height. During insertion, values below the current node go left, while equal or larger values go right. Equal amounts are retained as separate transactions rather than discarded; rotations may later place equal values on either side while preserving the tree's nondecreasing order.
+
+After each insertion, the code updates the node height and checks its balance factor. If either side is too tall, it performs the required single or double rotation, just like the vendor tree. This keeps the tree height logarithmic as the number of records grows.
+
+The insertion logic first follows the amount ordering, then updates heights and rebalances:
+
+```cpp
+if (rec.amountCents < node->record.amountCents) {
+    node->left = insertRecursive(node->left, rec);
+} else {
+    node->right = insertRecursive(node->right, rec);
+}
+
+node->height = 1 + maxVal(getHeight(node->left), getHeight(node->right));
+int balance = getBalance(node);
+if (balance > 1) {
+    if (getBalance(node->left) < 0) {
+        node->left = leftRotate(node->left);
+    }
+    return rightRotate(node);
+}
+if (balance < -1) {
+    if (getBalance(node->right) > 0) {
+        node->right = rightRotate(node->right);
+    }
+    return leftRotate(node);
+}
+```
+
+For an amount-range request, the tree visits only branches that could contain values between the lower and upper limits, then writes matching transactions to `amount_range_report.csv`. Both range limits are inclusive.
 
 Example from the source:
 
@@ -169,6 +274,8 @@ if (node->record.amountCents <= maxCents) {
 ```
 
 Because the tree is ordered by amount, the function skips branches that cannot contain values in the requested interval. It writes each in-range transaction and returns the number written.
+
+The traversal visits the left subtree only when the current amount is at least the minimum, and the right subtree only when it is at most the maximum. This pruning avoids scanning unrelated portions of the tree; the work is `O(log n + k)` for a balanced tree and `k` returned records. `clear()` recursively frees the nodes when resetting between runs.
 
 ### Section 7: Global state and engine orchestration
 

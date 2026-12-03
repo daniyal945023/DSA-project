@@ -8,9 +8,7 @@
 #include <vector>
 #include <emscripten.h>
 using namespace std;
-// ==========================================
-// 1. Transaction Record Struct
-// ==========================================
+
 struct TransactionRecord {
     char id[64];
     char date[32];
@@ -137,9 +135,7 @@ void writeTransactionCsv(ostream& output, const TransactionRecord& record) {
     output << '\n';
 }
 
-// ==========================================
-// 2. Custom Doubly Linked List (Audit Trail)
-// ==========================================
+
 struct ListNode {
     TransactionRecord record;
     ListNode* prev;
@@ -191,9 +187,7 @@ public:
     }
 };
 
-// ==========================================
-// 3. Custom HashTable (O(1) Exact Matching)
-// ==========================================
+
 struct HashNode {
     TransactionRecord record;
     HashNode* next;
@@ -256,9 +250,7 @@ public:
     }
 };
 
-// ==========================================
-// 4. Custom MaxHeap (Priority Discrepancy Queue)
-// ==========================================
+
 class CustomMaxHeap {
 private:
     TransactionRecord* array;
@@ -350,9 +342,7 @@ public:
     }
 };
 
-// ==========================================
-// 5. Custom Binary Search Tree (Vendor Prefix Search)
-// ==========================================
+
 struct VendorNode {
     string memo;
     VendorNode* left;
@@ -478,9 +468,7 @@ public:
     }
 };
 
-// ==========================================
-// 6. Custom AVL Tree (Dollar Range Queries)
-// ==========================================
+
 struct AVLNode {
     TransactionRecord record;
     AVLNode* left;
@@ -593,9 +581,7 @@ public:
     }
 };
 
-// ==========================================
-// 7. Global State & Engine Orchestration
-// ==========================================
+
 CustomHashTable glHashTable;
 CustomDoublyLinkedList auditList;
 CustomMaxHeap discrepancyQueue;
@@ -694,7 +680,7 @@ int processFilesFromMEMFS(const char* bankFilePath, const char* glFilePath) {
         if (!parseCSVLine(line.c_str(), rec)) return -3;
         totalProcessed++;
 
-        // Add memo to the vendor prefix search tree
+        
         vendorMemoTree.insert(rec.memo);
 
         if (glHashTable.findAndMarkMatched(rec.id, rec.amountCents)) {
@@ -702,7 +688,7 @@ int processFilesFromMEMFS(const char* bankFilePath, const char* glFilePath) {
             totalMatched++;
         } else {
             totalUnmatched++;
-            // Push discrepancy into MaxHeap
+        
             discrepancyQueue.insert(rec);
         }
 
